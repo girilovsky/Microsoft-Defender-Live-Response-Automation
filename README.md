@@ -56,7 +56,7 @@ Create your CSV with target devices
 Run it:
 
 ```powershell
-.\Defender-LiveResponse-Automation.ps1
+.\Defender-LiveResponse-Automation-Run-Script.ps1
 ```
 
 Output & Logging
