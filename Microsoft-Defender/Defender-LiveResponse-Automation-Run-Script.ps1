@@ -1,4 +1,4 @@
-#=== Configuration === 
+#=== Configuration ===
 # Here the necessary variables are defined, such as authentication credentials
 $tenantId = "your-tenant-id"
 $clientId = "your-client-id"
@@ -9,7 +9,7 @@ $fileName = "Your-Script-Name.ps1"
 $scriptPath = "C:\path\$fileName" # Adjust this path to where your file is located
 $csvPath = "C:\path\Devices.csv" # Path to CSV file with DeviceID and DeviceName columns
 $maxRetries = 3  # Maximum number of attempts for errors
-$pauseBetweenDevices = 30  # Seconds to wait between devices
+$maxParallelDevices = 10  # Maximum number of devices processed simultaneously
 
 # === Helper Functions ===
 # Function to get error response details (compatible with all PowerShell versions)
@@ -18,12 +18,12 @@ function Get-ErrorResponseDetails {
         [Parameter(Mandatory=$true)]
         [object]$ErrorObject
     )
-    
+
     try {
         if ($null -eq $ErrorObject.Exception.Response) {
             return "No response details available: $($ErrorObject.Exception.Message)"
         }
-        
+
         # PowerShell Core / PS 7+ method
         if ($PSVersionTable.PSVersion.Major -ge 6) {
             $responseBody = $ErrorObject.ErrorDetails.Message
@@ -52,7 +52,7 @@ function Extract-ActionIdFromError {
         [Parameter(Mandatory=$true)]
         [string]$ErrorMessage
     )
-    
+
     try {
         if ($ErrorMessage -match "active action id: ([0-9a-fA-F-]+)") {
             return $matches[1]
@@ -64,61 +64,36 @@ function Extract-ActionIdFromError {
     }
 }
 
-# Function to cancel a specific active session
-function Cancel-ActiveSession {
-    param (
-        [Parameter(Mandatory=$true)]
-        [string]$ActionId,
-        [Parameter(Mandatory=$true)]
-        [hashtable]$Headers
-    )
-    
-    try {
-        $cancelUrl = "https://api.securitycenter.microsoft.com/api/machineactions/$ActionId/cancel"
-        $cancelBody = @{
-            Comment = "Cancelled by automated script to allow new session to start"
-        } | ConvertTo-Json
-        
-        Invoke-RestMethod -Uri $cancelUrl -Method Post -Headers $Headers -Body $cancelBody | Out-Null
-        Write-Host "Session $ActionId successfully cancelled" -ForegroundColor Green
-        return $true
-    }
-    catch {
-        $errorDetails = Get-ErrorResponseDetails -ErrorObject $_
-        Write-Host "Error cancelling session $ActionId : $($_.Exception.Message)" -ForegroundColor Red
-        Write-Host "Response details: $errorDetails" -ForegroundColor Red
-        return $false
-    }
-}
-
-# Function to get new token if needed
+# Function to get new token
 function Get-NewToken {
+    param(
+        [string]$TenantId,
+        [string]$ClientId,
+        [string]$ClientSecret
+    )
     try {
-        $authUrl = "https://login.microsoftonline.com/$tenantId/oauth2/v2.0/token"
-        $authBody = @{ 
-            client_id = $clientId
+        $authUrl = "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token"
+        $authBody = @{
+            client_id = $ClientId
             scope = "https://api.securitycenter.microsoft.com/.default"
-            client_secret = $clientSecret
-            grant_type = "client_credentials" 
+            client_secret = $ClientSecret
+            grant_type = "client_credentials"
         }
         $tokenResponse = Invoke-RestMethod -Uri $authUrl -Method Post -Body $authBody
         return $tokenResponse.access_token
     }
     catch {
-        Write-Host "Error retrieving authentication token: $($_.Exception.Message)" -ForegroundColor Red
         return $null
     }
 }
 
-# === Authentication === 
-# Get an access token for the Microsoft Defender API
+# === Authentication ===
 Write-Host "Performing authentication..."
-$token = Get-NewToken
+$token = Get-NewToken -TenantId $tenantId -ClientId $clientId -ClientSecret $clientSecret
 if ($null -eq $token) {
     Write-Host "Authentication failed. Script aborted." -ForegroundColor Red
     exit
 }
-$headers = @{ "Authorization" = "Bearer $token"; "Content-Type" = "application/json" }
 
 # === Upload file to library (one-time) ===
 Write-Host "Uploading script to library..."
@@ -126,16 +101,14 @@ Write-Host "Uploading script to library..."
 try {
     $libraryUploadUrl = "https://api.securitycenter.microsoft.com/api/libraryfiles"
 
-    # Read file content
     $fileContent = Get-Content -Path $scriptPath -Raw
     if (-not $fileContent) {
-        $fileContent = " " # Prevent empty files
+        $fileContent = " "
     }
 
-    # Create form data for multipart request
     $boundary = [System.Guid]::NewGuid().ToString()
     $contentType = "multipart/form-data; boundary=$boundary"
-    
+
     $bodyLines = @(
         "--$boundary",
         "Content-Disposition: form-data; name=`"file`"; filename=`"$fileName`"",
@@ -156,19 +129,16 @@ try {
         "",
         "--$boundary--"
     )
-    
+
     $body = $bodyLines -join "`r`n"
-    
+
     $uploadHeaders = @{
         "Authorization" = "Bearer $token"
         "Content-Type" = $contentType
     }
-    
-    # Upload file to library
+
     $response = Invoke-RestMethod -Uri $libraryUploadUrl -Method Post -Headers $uploadHeaders -Body $body
-    $libraryFileId = $response.id
-    
-    Write-Host "File uploaded to library successfully. File ID: $libraryFileId"
+    Write-Host "File uploaded to library successfully. File ID: $($response.id)"
 }
 catch {
     $errorDetails = Get-ErrorResponseDetails -ErrorObject $_
@@ -184,19 +154,18 @@ try {
         Write-Host "No devices found in CSV file." -ForegroundColor Yellow
         exit
     }
-    
-    # Verify CSV has required columns
+
     $firstRecord = $devices[0]
     if (-not ($firstRecord.PSObject.Properties.Name -contains "DeviceID")) {
         Write-Host "Error: CSV file must contain a 'DeviceID' column." -ForegroundColor Red
         exit
     }
-    
+
     $hasDeviceName = $firstRecord.PSObject.Properties.Name -contains "DeviceName"
     if (-not $hasDeviceName) {
         Write-Host "Warning: CSV file does not contain a 'DeviceName' column. Proceeding with DeviceID only." -ForegroundColor Yellow
     }
-    
+
     Write-Host "Loaded $($devices.Count) devices from CSV."
 }
 catch {
@@ -204,173 +173,219 @@ catch {
     exit
 }
 
-# === Process each device ===
-$results = @()
-foreach ($device in $devices) {
-    $deviceId = $device.DeviceID
-    $deviceName = if ($hasDeviceName) { $device.DeviceName } else { "Unknown" }
-    
-    if (-not $deviceId) {
-        Write-Host "Warning: Device without DeviceID skipped." -ForegroundColor Yellow
-        continue
-    }
-    
-    Write-Host "`nProcessing device: $deviceId (Name: $deviceName)"
-    
-    # Ensure a fresh token for each device
-    $token = Get-NewToken
-    if ($null -eq $token) {
-        Write-Host "Could not get valid token, skipping device." -ForegroundColor Red
-        $results += [PSCustomObject]@{
-            DeviceID = $deviceId
-            DeviceName = $deviceName
-            Status = "Error"
-            Error = "Authentication error"
-        }
-        continue
-    }
-    $headers = @{ 
-        "Authorization" = "Bearer $token"
-        "Content-Type" = "application/json"
-    }
-    
-    # Check if device is active
-    try {
-        $deviceUrl = "https://api.securitycenter.microsoft.com/api/machines/$deviceId"
-        $deviceInfo = Invoke-RestMethod -Uri $deviceUrl -Method Get -Headers $headers
-        
-        if ($deviceInfo.healthStatus -ne "Active") { 
-            Write-Host "Device not active. Skipping." -ForegroundColor Yellow
-            $results += [PSCustomObject]@{
-                DeviceID = $deviceId
-                DeviceName = $deviceName
-                Status = "Inactive"
-                Error = "Device not active"
+# === Process devices in parallel using Runspace Pool ===
+Write-Host "`nStarting parallel processing with up to $maxParallelDevices concurrent devices..." -ForegroundColor Cyan
+
+# Thread-safe result collection
+$resultBag = [System.Collections.Concurrent.ConcurrentBag[object]]::new()
+
+# Scriptblock executed in each runspace
+$workerScript = {
+    param(
+        [string]$DeviceId,
+        [string]$DeviceName,
+        [string]$FileName,
+        [string]$TenantId,
+        [string]$ClientId,
+        [string]$ClientSecret,
+        [int]$MaxRetries
+    )
+
+    function Get-Token {
+        param([string]$TenantId, [string]$ClientId, [string]$ClientSecret)
+        try {
+            $authUrl = "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token"
+            $authBody = @{
+                client_id     = $ClientId
+                scope         = "https://api.securitycenter.microsoft.com/.default"
+                client_secret = $ClientSecret
+                grant_type    = "client_credentials"
             }
-            continue
-        }
-        Write-Host "Device is active, proceeding with script execution."
+            $r = Invoke-RestMethod -Uri $authUrl -Method Post -Body $authBody
+            return $r.access_token
+        } catch { return $null }
     }
-    catch {
-        $errorDetails = Get-ErrorResponseDetails -ErrorObject $_
-        Write-Host "Error retrieving device info: $($_.Exception.Message)" -ForegroundColor Red
-        Write-Host "Response details: $errorDetails" -ForegroundColor Red
-        $results += [PSCustomObject]@{
-            DeviceID = $deviceId
-            DeviceName = $deviceName
-            Status = "Error"
-            Error = "Error retrieving device info: $($_.Exception.Message)"
-        }
-        continue
+
+    function Get-ErrorBody {
+        param([object]$Err)
+        try {
+            if ($null -eq $Err.Exception.Response) { return $Err.Exception.Message }
+            if ($PSVersionTable.PSVersion.Major -ge 6) {
+                $b = $Err.ErrorDetails.Message
+                if ([string]::IsNullOrEmpty($b)) { $b = $Err.Exception.Response.Content.ReadAsStringAsync().Result }
+                return $b
+            } else {
+                $s = $Err.Exception.Response.GetResponseStream()
+                $rd = New-Object System.IO.StreamReader($s)
+                $b = $rd.ReadToEnd(); $rd.Dispose(); return $b
+            }
+        } catch { return $Err.Exception.Message }
     }
-    
-    # Execute script on device with retry mechanism
+
+    $log = [System.Collections.Generic.List[string]]::new()
+    $log.Add("[$DeviceName] Starting...")
+
+    # Get token and check device health
+    $tok = Get-Token -TenantId $TenantId -ClientId $ClientId -ClientSecret $ClientSecret
+    if ($null -eq $tok) {
+        $log.Add("[$DeviceName] Authentication failed.")
+        return [PSCustomObject]@{ DeviceID=$DeviceId; DeviceName=$DeviceName; Status="Error"; ResponseID=""; Error="Authentication error"; Log=$log }
+    }
+    $hdrs = @{ "Authorization" = "Bearer $tok"; "Content-Type" = "application/json" }
+
+    try {
+        $deviceInfo = Invoke-RestMethod -Uri "https://api.securitycenter.microsoft.com/api/machines/$DeviceId" -Method Get -Headers $hdrs
+        if ($deviceInfo.healthStatus -ne "Active") {
+            $log.Add("[$DeviceName] Device not active (status: $($deviceInfo.healthStatus)). Skipping.")
+            return [PSCustomObject]@{ DeviceID=$DeviceId; DeviceName=$DeviceName; Status="Inactive"; ResponseID=""; Error="Device not active"; Log=$log }
+        }
+        $log.Add("[$DeviceName] Device is active.")
+    } catch {
+        $errBody = Get-ErrorBody -Err $_
+        $log.Add("[$DeviceName] Error checking device health: $errBody")
+        return [PSCustomObject]@{ DeviceID=$DeviceId; DeviceName=$DeviceName; Status="Error"; ResponseID=""; Error="Health check failed: $($_.Exception.Message)"; Log=$log }
+    }
+
+    # Execute script with retry
     $success = $false
     $retryCount = 0
     $errorMsg = ""
     $responseId = ""
-    
-    while (-not $success -and $retryCount -lt $maxRetries) {
-        $retryCount++
-        
-        try {
-            Write-Host "Attempt $retryCount to execute script on $deviceId (Name: $deviceName)..." -ForegroundColor Cyan
-            $sessionUrl = "https://api.securitycenter.microsoft.com/api/machines/$deviceId/runliveresponse"
-            $sessionBody = @{ 
-                "Commands" = @(
-                    @{ 
-                        "type" = "RunScript"; 
-                        "params" = @(
-                            @{ 
-                                "key" = "ScriptName"; 
-                                "value" = $fileName 
-                            }
-                        ) 
-                    }
-                ); 
-                "Comment" = "Automated live response (attempt $retryCount)" 
-            }
 
-            $jsonBody = $sessionBody | ConvertTo-Json -Depth 10
-            $sessionResponse = Invoke-RestMethod -Uri $sessionUrl -Method Post -Headers $headers -Body $jsonBody
-            
-            $responseId = $sessionResponse.id
-            Write-Host "Command successfully sent to $deviceId. Response ID: $responseId" -ForegroundColor Green
+    while (-not $success -and $retryCount -lt $MaxRetries) {
+        $retryCount++
+        $log.Add("[$DeviceName] Attempt $retryCount...")
+
+        try {
+            $sessionBody = @{
+                Commands = @(
+                    @{ type = "RunScript"; params = @(@{ key = "ScriptName"; value = $FileName }) }
+                )
+                Comment = "Automated live response (attempt $retryCount)"
+            } | ConvertTo-Json -Depth 10
+
+            $resp = Invoke-RestMethod -Uri "https://api.securitycenter.microsoft.com/api/machines/$DeviceId/runliveresponse" `
+                -Method Post -Headers $hdrs -Body $sessionBody
+            $responseId = $resp.id
+            $log.Add("[$DeviceName] SUCCESS. Response ID: $responseId")
             $success = $true
-        }
-        catch {
-            $errorDetails = Get-ErrorResponseDetails -ErrorObject $_
+        } catch {
+            $errBody = Get-ErrorBody -Err $_
             $errorMsg = $_.Exception.Message
-            Write-Host "Error executing command on $deviceId (attempt $retryCount): $errorMsg" -ForegroundColor Red
-            Write-Host "Response details: $errorDetails" -ForegroundColor Red
-            
-            # Check for ActiveRequestAlreadyExists error
-            if ($errorDetails -match "ActiveRequestAlreadyExists") {
-                Write-Host "There is already an active session. Trying to cancel it..." -ForegroundColor Yellow
-                $activeActionId = Extract-ActionIdFromError -ErrorMessage $errorDetails
-                
-                if ($null -ne $activeActionId) {
-                    Write-Host "Active session found with ID: $activeActionId"
-                    $cancelled = Cancel-ActiveSession -ActionId $activeActionId -Headers $headers
-                    
-                    if ($cancelled) {
-                        Write-Host "Waiting for 45 seconds after cancelling the session..." -ForegroundColor Yellow
-                        Start-Sleep -Seconds 45  # Longer wait time after cancellation
+            $log.Add("[$DeviceName] Error (attempt $retryCount): $errorMsg | $errBody")
+
+            if ($errBody -match "ActiveRequestAlreadyExists") {
+                $log.Add("[$DeviceName] Active session detected. Attempting to cancel...")
+                $activeId = $null
+                if ($errBody -match "active action id: ([0-9a-fA-F-]+)") { $activeId = $matches[1] }
+
+                if ($null -ne $activeId) {
+                    try {
+                        $cancelBody = @{ Comment = "Cancelled by automated script" } | ConvertTo-Json
+                        Invoke-RestMethod -Uri "https://api.securitycenter.microsoft.com/api/machineactions/$activeId/cancel" `
+                            -Method Post -Headers $hdrs -Body $cancelBody | Out-Null
+                        $log.Add("[$DeviceName] Session $activeId cancelled. Waiting 45s...")
+                        Start-Sleep -Seconds 45
+                    } catch {
+                        $log.Add("[$DeviceName] Could not cancel session: $($_.Exception.Message)")
+                        Start-Sleep -Seconds 60
                     }
                 } else {
-                    Write-Host "Could not find action ID in error message. Waiting 60 seconds..." -ForegroundColor Yellow
+                    $log.Add("[$DeviceName] Could not extract action ID. Waiting 60s...")
                     Start-Sleep -Seconds 60
                 }
             } else {
-                # For other errors, wait proportionally to retry number
                 $waitTime = 15 * $retryCount
-                Write-Host "Waiting for $waitTime seconds before next attempt..." -ForegroundColor Yellow
+                $log.Add("[$DeviceName] Waiting ${waitTime}s before retry...")
                 Start-Sleep -Seconds $waitTime
             }
-            
-            # Refresh token for next attempt
-            if ($retryCount -lt $maxRetries) {
-                $token = Get-NewToken
-                $headers = @{ 
-                    "Authorization" = "Bearer $token"
-                    "Content-Type" = "application/json"
-                }
+
+            if ($retryCount -lt $MaxRetries) {
+                $tok = Get-Token -TenantId $TenantId -ClientId $ClientId -ClientSecret $ClientSecret
+                $hdrs = @{ "Authorization" = "Bearer $tok"; "Content-Type" = "application/json" }
             }
         }
     }
-    
-    # Add result
+
     if ($success) {
-        $results += [PSCustomObject]@{
-            DeviceID = $deviceId
-            DeviceName = $deviceName
-            Status = "Success"
-            ResponseID = $responseId
-            Error = ""
-        }
+        return [PSCustomObject]@{ DeviceID=$DeviceId; DeviceName=$DeviceName; Status="Success"; ResponseID=$responseId; Error=""; Log=$log }
     } else {
-        $results += [PSCustomObject]@{
-            DeviceID = $deviceId
-            DeviceName = $deviceName
-            Status = "Error"
-            Error = "Error after $maxRetries attempts: $errorMsg"
-        }
-    }
-    
-    # Pause between devices
-    if ($device -ne $devices[-1]) {  # Skip pause for the last device
-        Write-Host "Waiting for $pauseBetweenDevices seconds before next device..." -ForegroundColor Cyan
-        Start-Sleep -Seconds $pauseBetweenDevices
+        return [PSCustomObject]@{ DeviceID=$DeviceId; DeviceName=$DeviceName; Status="Error"; ResponseID=""; Error="Failed after $MaxRetries attempts: $errorMsg"; Log=$log }
     }
 }
 
-# Display results
-Write-Host "`n=== Results ===" -ForegroundColor Cyan
-$results | Format-Table -AutoSize
+# Build runspace pool
+$pool = [RunspaceFactory]::CreateRunspacePool(1, $maxParallelDevices)
+$pool.Open()
 
-# Save results
+$jobs = [System.Collections.Generic.List[hashtable]]::new()
+
+foreach ($device in $devices) {
+    $deviceId   = $device.DeviceID
+    $deviceName = if ($hasDeviceName) { $device.DeviceName } else { "Unknown" }
+
+    if (-not $deviceId) {
+        Write-Host "Warning: Device without DeviceID skipped." -ForegroundColor Yellow
+        continue
+    }
+
+    $ps = [PowerShell]::Create()
+    $ps.RunspacePool = $pool
+    [void]$ps.AddScript($workerScript)
+    [void]$ps.AddParameters(@{
+        DeviceId    = $deviceId
+        DeviceName  = $deviceName
+        FileName    = $fileName
+        TenantId    = $tenantId
+        ClientId    = $clientId
+        ClientSecret = $clientSecret
+        MaxRetries  = $maxRetries
+    })
+
+    $jobs.Add(@{ PowerShell = $ps; Handle = $ps.BeginInvoke(); DeviceId = $deviceId; DeviceName = $deviceName })
+    Write-Host "Queued: $deviceId ($deviceName)" -ForegroundColor DarkCyan
+}
+
+Write-Host "`nWaiting for $($jobs.Count) jobs to complete..." -ForegroundColor Cyan
+
+# Collect results
+$results = @()
+foreach ($job in $jobs) {
+    try {
+        $result = $job.PowerShell.EndInvoke($job.Handle)
+        if ($result) {
+            $obj = $result[0]
+            # Print per-device log lines
+            foreach ($line in $obj.Log) { Write-Host $line }
+            $results += $obj
+        }
+    } catch {
+        Write-Host "Error collecting result for $($job.DeviceId): $($_.Exception.Message)" -ForegroundColor Red
+        $results += [PSCustomObject]@{
+            DeviceID   = $job.DeviceId
+            DeviceName = $job.DeviceName
+            Status     = "Error"
+            ResponseID = ""
+            Error      = "Runspace error: $($_.Exception.Message)"
+        }
+    } finally {
+        $job.PowerShell.Dispose()
+    }
+}
+
+$pool.Close()
+$pool.Dispose()
+
+# === Display and save results ===
+Write-Host "`n=== Results ===" -ForegroundColor Cyan
+$results | Select-Object DeviceID, DeviceName, Status, ResponseID, Error | Format-Table -AutoSize
+
 $resultsCsvPath = "C:\Defender\Results-$(Get-Date -Format 'yyyyMMdd-HHmmss').csv"
-$results | Export-Csv -Path $resultsCsvPath -NoTypeInformation
+$results | Select-Object DeviceID, DeviceName, Status, ResponseID, Error | Export-Csv -Path $resultsCsvPath -NoTypeInformation
 Write-Host "Results saved to: $resultsCsvPath" -ForegroundColor Green
 
+$successCount = ($results | Where-Object { $_.Status -eq "Success" }).Count
+$errorCount   = ($results | Where-Object { $_.Status -eq "Error" }).Count
+$inactiveCount= ($results | Where-Object { $_.Status -eq "Inactive" }).Count
+Write-Host "`nSummary: $successCount succeeded, $errorCount failed, $inactiveCount inactive." -ForegroundColor Cyan
 Write-Host "`nScript completed." -ForegroundColor Green
