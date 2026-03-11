@@ -9,7 +9,7 @@ $fileName = "Your-Script-Name.ps1"
 $scriptPath = "C:\path\$fileName" # Adjust this path to where your file is located
 $csvPath = "C:\path\Devices.csv" # Path to CSV file with DeviceID and DeviceName columns
 $maxRetries = 3  # Maximum number of attempts for errors
-$maxParallelDevices = 10  # Maximum number of devices processed simultaneously
+$maxParallelDevices = 17  # Maximum number of devices processed simultaneously
 
 # === Helper Functions ===
 # Function to get error response details (compatible with all PowerShell versions)
